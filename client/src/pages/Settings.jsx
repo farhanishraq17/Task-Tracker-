@@ -72,7 +72,7 @@ export default function Settings() {
   const s = settings;
   const save = async (patch) => { const r = await mutate(() => api.settings.update(patch)); if (r) await reloadSettings(); };
   const setChannel = (ch, on) => save({ channels: { ...s.channels, [ch]: on } });
-  const test = async (ch) => { setTesting(ch); try { await api.settings.test(ch); toast(ch === 'browser' ? 'Sent — you should see it now' : `Test ${ch} notification sent`); } catch (e) { toast(e.message, 'error'); } setTesting(''); };
+  const test = async (ch) => { setTesting(ch); try { await api.settings.test(ch); if (ch === 'browser') window.dispatchEvent(new Event('reminders-poll')); toast(ch === 'browser' ? 'Sent — you should see it now' : `Test ${ch} notification sent`); } catch (e) { toast(e.message, 'error'); } setTesting(''); };
   const askPermission = async () => { if (typeof Notification === 'undefined') return; const p = await Notification.requestPermission(); setPerm(p); if (p === 'granted') toast('Browser notifications enabled'); };
   const importFile = async (file) => {
     if (!file) return;

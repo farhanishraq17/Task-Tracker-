@@ -344,3 +344,30 @@ test('login: gate, wrong password, session cookie, logout', async () => {
     assert.equal(await authed('/api/tasks'), 401, 'changing the password logs everyone out');
   } finally { delete process.env.AUTH_PASSWORD; }
 });
+
+test('hosted reminders: cron is secret-protected and rate-locked; open tabs receive browser reminders by polling', async () => {
+  process.env.CRON_SECRET = 's3cret';
+  try {
+    assert.equal((await api('POST', '/api/cron/tick')).status, 401, 'no secret');
+    assert.equal(await fetch(base + '/api/cron/tick?key=wrong').then((r) => r.status), 401);
+    const first = await fetch(base + '/api/cron/tick', { method: 'POST', headers: { authorization: 'Bearer s3cret' } }).then((r) => r.json());
+    assert.equal(first.ok, true);
+    assert.equal(first.skipped, undefined, 'first tick runs');
+    const second = await fetch(base + '/api/cron/tick?key=s3cret').then((r) => r.json());
+    assert.ok(second.skipped, 'an immediate second tick is skipped by the lock');
+
+    const start = (await api('GET', '/api/reminders')).body; // an open tab: learns its position, stamps last_poll
+    assert.deepEqual(start.items, []);
+    const now = new Date();
+    now.setSeconds(0, 0);
+    const due = new Date(now.getTime() + 10 * 60000);
+    const t = await api('POST', '/api/tasks', { title: 'Polled reminder', due_at: toLocal(due), reminders: [30] });
+    await tick(now);
+    const got = (await api('GET', `/api/reminders?since=${start.next}`)).body;
+    const mine = got.items.filter((i) => i.task_id === t.body.id);
+    assert.equal(mine.length, 1);
+    assert.match(mine[0].title, /Polled reminder/);
+    assert.ok(mine[0].body.includes('Due'), 'body carried to the tab');
+    assert.equal((await api('GET', `/api/reminders?since=${got.next}`)).body.items.length, 0, 'not delivered twice');
+  } finally { delete process.env.CRON_SECRET; }
+});

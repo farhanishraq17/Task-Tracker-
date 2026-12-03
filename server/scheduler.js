@@ -1,4 +1,4 @@
-// Background reminder engine. Runs inside the server process every 30s, independent of any open browser tab.
+// Background reminder engine. Locally it runs inside the server process every 30s; on Vercel an external pinger calls tick() via /api/cron/tick.
 // Idempotency: every (task, reminder_key, channel) is recorded in notification_log, so nothing is sent twice.
 // Reminder keys embed the deadline, so rescheduling a task naturally re-arms its reminders.
 import { db, isRemote, getSettings, saveSettings } from './db.js';
@@ -10,7 +10,7 @@ import * as notify from './notify.js';
 const GRACE_MS = 3 * 3600e3; // reminders older than this (server was off) are marked skipped, never sent late
 const MAX_ATTEMPTS = 3;
 const CHANNELS = ['browser', 'desktop', 'email', 'whatsapp'];
-const baseUrl = () => `http://localhost:${process.env.PORT || 3000}`;
+const baseUrl = notify.baseUrl;
 
 export function describeOffset(min) {
   if (min === 0) return 'Due now';
@@ -37,9 +37,10 @@ export async function dispatch({ task_id, key, title, body, url, whatsapp = true
     return row && (row.status !== 'failed' || row.attempts >= MAX_ATTEMPTS);
   };
   const senders = {
-    browser: () => notify.sendBrowser({ task_id, key, title, body, url }),
+    // Browser reminders are queued in the log; open tabs pick them up by polling /api/reminders (see cron.js).
+    browser: async () => ((await notify.browserConnected()) ? { detail: body } : { skipped: 'dashboard is not open in a browser' }),
     // Desktop toasts are the fallback for when no dashboard tab is open (avoids double-notifying).
-    desktop: () => (notify.browserConnected() && settings.channels.browser ? { skipped: 'dashboard open in browser' } : notify.sendDesktop(title, body, url)),
+    desktop: async () => ((await notify.browserConnected()) && settings.channels.browser ? { skipped: 'dashboard open in browser' } : notify.sendDesktop(title, body, url)),
     email: () => notify.sendEmail(title, `${body}\n\nOpen: ${url}`, notify.emailHtml(title, body, url)),
     whatsapp: () => notify.sendWhatsApp(`*${title}*\n${body}\n${url}`),
   };
@@ -55,7 +56,7 @@ export async function dispatch({ task_id, key, title, body, url, whatsapp = true
     try {
       const r = await senders[ch]();
       results[ch] = r?.skipped ? 'skipped' : 'sent';
-      await logRow(task_id, key, ch, results[ch], r?.skipped || null, title);
+      await logRow(task_id, key, ch, results[ch], r?.skipped || r?.detail || null, title);
     } catch (e) {
       results[ch] = e.skipped ? 'skipped' : 'failed';
       await logRow(task_id, key, ch, results[ch], e.message, title);

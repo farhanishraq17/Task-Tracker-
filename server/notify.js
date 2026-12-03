@@ -2,6 +2,7 @@
 // Credentials come only from environment variables (.env) — see .env.example.
 import { execFile } from 'node:child_process';
 import nodemailer from 'nodemailer';
+import { db } from './db.js';
 
 const env = process.env;
 
@@ -73,7 +74,7 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 const TOAST_B64 = Buffer.from(TOAST_SCRIPT, 'utf16le').toString('base64');
 
 export function sendDesktop(title, body, url) {
-  if (process.platform !== 'win32') return Promise.reject(new Error('Desktop toasts are only implemented for Windows'));
+  if (process.platform !== 'win32') return Promise.reject(Object.assign(new Error('Desktop toasts are only implemented for Windows'), { skipped: true }));
   const xml = `<toast activationType="protocol" launch="${escXml(url)}"><visual><binding template="ToastGeneric"><text>${escXml(title)}</text><text>${escXml(body)}</text></binding></visual></toast>`;
   return new Promise((resolve, reject) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', TOAST_B64],
@@ -82,27 +83,14 @@ export function sendDesktop(title, body, url) {
   });
 }
 
-// ---- browser (Server-Sent Events to open dashboard tabs) ----
-const clients = new Set();
+// ---- browser (queued in notification_log, picked up by open tabs polling /api/reminders) ----
+// A poll stamps last_poll, so 'is a tab open?' works across serverless instances.
+export const markTabOpen = () => db.run("INSERT INTO settings(key, value) VALUES ('last_poll', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", String(Date.now()));
+export const browserConnected = async () => {
+  const r = await db.get("SELECT value FROM settings WHERE key = 'last_poll'");
+  return !!r && Date.now() - Number(r.value) < 90000;
+};
 
-export function sseHandler(req, res) {
-  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
-  res.write('retry: 3000\n\n');
-  clients.add(res);
-  req.on('close', () => clients.delete(res));
-}
-
-export const browserConnected = () => clients.size > 0;
-
-export function broadcast(event, payload) {
-  const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const c of clients) c.write(msg);
-  return clients.size;
-}
-
-export function sendBrowser(payload) {
-  if (!clients.size) throw Object.assign(new Error('Dashboard is not open in a browser'), { skipped: true });
-  broadcast('reminder', payload);
-}
-
-setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25000).unref();
+/** Public address used in reminder links. */
+export const baseUrl = () => process.env.APP_URL
+  || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : `http://localhost:${process.env.PORT || 3000}`);

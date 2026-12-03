@@ -13,7 +13,8 @@ import { resources, collections } from './resources.js';
 import insights from './insights.js';
 import data from './data.js';
 import settings from './settings.js';
-import { sseHandler, emailConfigured, whatsappConfigured } from './notify.js';
+import { cron, reminders } from './cron.js';
+import { emailConfigured, whatsappConfigured } from './notify.js';
 import { startScheduler } from './scheduler.js';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -28,6 +29,7 @@ app.set('trust proxy', 1); // Vercel: real client IP and https detection
 app.use(express.json({ limit: '50mb' }));
 
 app.use('/api/auth', auth);
+app.use('/api/cron', cron); // has its own CRON_SECRET check, so it sits before the login gate
 app.use(['/api', '/files'], requireAuth); // everything below needs the login (when AUTH_PASSWORD is set)
 
 app.use('/api/tasks', tasks);
@@ -37,7 +39,7 @@ app.use('/api/collections', collections);
 app.use('/api/settings', settings);
 app.use('/api/data', data);
 app.use('/api', insights); // /api/dashboard, /api/insights, /api/calendar
-app.get('/api/events', sseHandler);
+app.use('/api/reminders', reminders);
 app.use('/api', (req, res) => res.status(404).json({ error: `No API route for ${req.method} ${req.path}` }));
 
 app.use('/files', files);

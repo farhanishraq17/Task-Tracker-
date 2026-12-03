@@ -47,20 +47,30 @@ function Shell() {
   // Deep link: #/tasks?task=12 (used by notifications) opens the task.
   useEffect(() => { if (params.task) openTask(Number(params.task)); }, [params.task, openTask]);
 
-  // Live reminders from the server (Server-Sent Events). EventSource reconnects by itself.
+  // Reminders: poll the server (works on serverless hosting). First poll only learns the position, so no backlog floods in.
   useEffect(() => {
-    const es = new EventSource('/api/events');
-    es.addEventListener('reminder', (e) => {
-      const r = JSON.parse(e.data);
-      toast(r.body, 'reminder', { title: r.title, task_id: r.task_id });
-      if ('Notification' in window && Notification.permission === 'granted') {
-        try {
-          const n = new Notification(r.title, { body: r.body, tag: r.key });
-          n.onclick = () => { window.focus(); if (r.task_id) openTask(r.task_id); };
-        } catch { /* notifications unavailable in this context */ }
-      }
-    });
-    return () => es.close();
+    let since = null;
+    const poll = async () => {
+      try {
+        const r = await api.reminders(since);
+        for (const x of r.items) {
+          toast(x.body, 'reminder', { title: x.title, task_id: x.task_id });
+          if ('Notification' in window && Notification.permission === 'granted') {
+            try {
+              const n = new Notification(x.title, { body: x.body, tag: x.key });
+              n.onclick = () => { window.focus(); if (x.task_id) openTask(x.task_id); };
+            } catch { /* notifications unavailable in this context */ }
+          }
+        }
+        since = r.next;
+      } catch { /* offline or logged out: try again next tick */ }
+    };
+    poll();
+    const timer = setInterval(poll, 30000);
+    const wake = () => { if (document.visibilityState === 'visible') poll(); };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('reminders-poll', poll);
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', wake); window.removeEventListener('reminders-poll', poll); };
   }, [toast, openTask]);
 
   if (!settings && !error) return <div className="loading-screen"><span className="loading-text">Loading</span></div>;

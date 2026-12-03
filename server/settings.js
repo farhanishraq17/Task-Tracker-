@@ -98,9 +98,9 @@ r.post('/test/:channel', async (req, res) => {
   const ch = oneOf(req.params.channel, ['browser', 'desktop', 'email', 'whatsapp'], 'Channel');
   const title = 'Test notification';
   const body = `Your reminders are working. Sent ${nowLocal().replace('T', ' at ')}.`;
-  const url = `http://localhost:${process.env.PORT || 3000}/`;
+  const url = `${notify.baseUrl()}/`;
   try {
-    if (ch === 'browser') notify.sendBrowser({ task_id: 0, key: `test|${Date.now()}`, title, body, url });
+    if (ch === 'browser') await db.run("INSERT INTO notification_log (task_id, reminder_key, channel, status, detail, title, attempts, created_at) VALUES (0, ?, 'browser', 'sent', ?, ?, 1, ?)", `test|${Date.now()}`, body, title, nowLocal()); // shown by the next poll
     else if (ch === 'desktop') await notify.sendDesktop(title, body, url);
     else if (ch === 'email') await notify.sendEmail(title, `${body}\n\n${url}`, notify.emailHtml(title, body, url));
     else await notify.sendWhatsApp(`*${title}*\n${body}`);

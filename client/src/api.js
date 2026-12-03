@@ -29,6 +29,7 @@ export const api = {
     login: (password) => req('POST', '/api/auth/login', { password }),
     logout: () => req('POST', '/api/auth/logout'),
   },
+  reminders: (since) => req('GET', `/api/reminders${since == null ? '' : `?since=${since}`}`),
   dashboard: () => req('GET', '/api/dashboard'),
   insights: () => req('GET', '/api/insights'),
   calendar: (from, to) => req('GET', `/api/calendar${qs({ from, to })}`),
