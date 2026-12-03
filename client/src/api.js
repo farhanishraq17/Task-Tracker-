@@ -9,7 +9,9 @@ async function req(method, url, body, headers = {}) {
   }
   let res;
   try { res = await fetch(url, init); } catch { throw new Error('Cannot reach the local server. Is it running?'); }
+  if (res.status === 413) throw new Error('That file is too large to upload here (hosted limit is 4.5 MB).');
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !url.startsWith('/api/auth/')) window.dispatchEvent(new Event('auth-required')); // session expired: show the login
   if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
   return data;
 }
@@ -22,6 +24,11 @@ const qs = (o) => {
 };
 
 export const api = {
+  auth: {
+    status: () => req('GET', '/api/auth/status'),
+    login: (password) => req('POST', '/api/auth/login', { password }),
+    logout: () => req('POST', '/api/auth/logout'),
+  },
   dashboard: () => req('GET', '/api/dashboard'),
   insights: () => req('GET', '/api/insights'),
   calendar: (from, to) => req('GET', `/api/calendar${qs({ from, to })}`),

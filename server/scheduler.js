@@ -1,7 +1,7 @@
 // Background reminder engine. Runs inside the server process every 30s, independent of any open browser tab.
 // Idempotency: every (task, reminder_key, channel) is recorded in notification_log, so nothing is sent twice.
 // Reminder keys embed the deadline, so rescheduling a task naturally re-arms its reminders.
-import { db, getSettings, saveSettings } from './db.js';
+import { db, isRemote, getSettings, saveSettings } from './db.js';
 import { toDate, toLocal, parseLocal, fmtDateTime, addDays } from './time.js';
 import { TASK_DATE, TASK_ORDER, OVERDUE } from './tasks.js';
 import { createBackup, pruneBackups } from './data.js';
@@ -20,8 +20,8 @@ export function describeOffset(min) {
   return min > 0 ? `Due in ${s}` : `Overdue by ${s}`;
 }
 
-function logRow(task_id, key, channel, status, detail, title) {
-  db.run(`INSERT INTO notification_log (task_id, reminder_key, channel, status, detail, title, attempts, created_at) VALUES (?,?,?,?,?,?,1,?)
+async function logRow(task_id, key, channel, status, detail, title) {
+  await db.run(`INSERT INTO notification_log (task_id, reminder_key, channel, status, detail, title, attempts, created_at) VALUES (?,?,?,?,?,?,1,?)
     ON CONFLICT(task_id, reminder_key, channel) DO UPDATE SET status = excluded.status, detail = excluded.detail, attempts = attempts + 1, created_at = excluded.created_at`,
   task_id, key, channel, status, detail ?? null, title ?? null, toLocal(new Date()));
 }
@@ -30,7 +30,8 @@ function logRow(task_id, key, channel, status, detail, title) {
  * Send one reminder through every enabled channel that has not handled it yet.
  * `handled` is a Map of "task|key|channel" -> log row, loaded once per tick.
  */
-export async function dispatch({ task_id, key, title, body, url, whatsapp = true }, settings = getSettings(), handled = new Map()) {
+export async function dispatch({ task_id, key, title, body, url, whatsapp = true }, settings, handled = new Map()) {
+  settings ??= await getSettings();
   const done = (ch) => {
     const row = handled.get(`${task_id}|${key}|${ch}`);
     return row && (row.status !== 'failed' || row.attempts >= MAX_ATTEMPTS);
@@ -54,17 +55,17 @@ export async function dispatch({ task_id, key, title, body, url, whatsapp = true
     try {
       const r = await senders[ch]();
       results[ch] = r?.skipped ? 'skipped' : 'sent';
-      logRow(task_id, key, ch, results[ch], r?.skipped || null, title);
+      await logRow(task_id, key, ch, results[ch], r?.skipped || null, title);
     } catch (e) {
       results[ch] = e.skipped ? 'skipped' : 'failed';
-      logRow(task_id, key, ch, results[ch], e.message, title);
+      await logRow(task_id, key, ch, results[ch], e.message, title);
     }
   }
   return results;
 }
 
 /** One log row (channel 'all') for a reminder that will never be sent, so the key counts as handled. */
-const markSkipped = (task_id, key, reason, title) => logRow(task_id, key, 'all', 'skipped', reason, title);
+const markSkipped = async (task_id, key, reason, title) => await logRow(task_id, key, 'all', 'skipped', reason, title);
 
 /** Why a stale reminder is being skipped: the task was (re)scheduled after the reminder time, or the server was off. */
 const staleReason = (task, fireAt) => (fireAt < parseLocal(task.updated_at).getTime() ? 'reminder time was already in the past when the task was scheduled' : 'missed: server was not running');
@@ -76,14 +77,14 @@ export async function tick(now = new Date()) {
   if (running) return;
   running = true;
   try {
-    const s = getSettings();
+    const s = await getSettings();
     const nowMs = now.getTime();
     const todayStr = toDate(now);
     const nowStr = toLocal(now);
-    const handled = new Map(db.all('SELECT task_id, reminder_key, channel, status, attempts FROM notification_log').map((r) => [`${r.task_id}|${r.reminder_key}|${r.channel}`, r]));
+    const handled = new Map((await db.all('SELECT task_id, reminder_key, channel, status, attempts FROM notification_log')).map((r) => [`${r.task_id}|${r.reminder_key}|${r.channel}`, r]));
     const isHandled = (task_id, key) => [...CHANNELS, 'all'].some((ch) => handled.has(`${task_id}|${key}|${ch}`));
 
-    const tasks = db.all(`SELECT t.*, p.name AS project_name FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
+    const tasks = await db.all(`SELECT t.*, p.name AS project_name FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
       WHERE t.status != 'Completed' AND (t.due_at IS NOT NULL OR (t.scheduled_date IS NOT NULL AND t.start_time IS NOT NULL) OR t.schedules IS NOT NULL)`);
 
     for (const t of tasks) {
@@ -97,7 +98,7 @@ export async function tick(now = new Date()) {
           const fireAt = dueMs - off * 60000;
           if (fireAt > nowMs) continue;
           const key = `due|${t.due_at}|${off}`;
-          if (nowMs - fireAt > GRACE_MS) { if (!isHandled(t.id, key)) markSkipped(t.id, key, staleReason(t, fireAt), t.title); continue; }
+          if (nowMs - fireAt > GRACE_MS) { if (!isHandled(t.id, key)) await markSkipped(t.id, key, staleReason(t, fireAt), t.title); continue; }
           await dispatch({ task_id: t.id, key, title: `${describeOffset(off)}: ${t.title}`, body: `Due ${fmtDateTime(t.due_at)} · ${meta}`, url, whatsapp: !!t.notify_whatsapp }, s, handled);
         }
       }
@@ -106,7 +107,7 @@ export async function tick(now = new Date()) {
         const startMs = parseLocal(startStr).getTime();
         if (startMs <= nowMs) {
           const key = `start|${startStr}`;
-          if (nowMs - startMs > GRACE_MS) { if (!isHandled(t.id, key)) markSkipped(t.id, key, staleReason(t, startMs), t.title); }
+          if (nowMs - startMs > GRACE_MS) { if (!isHandled(t.id, key)) await markSkipped(t.id, key, staleReason(t, startMs), t.title); }
           else await dispatch({ task_id: t.id, key, title: `Starting now: ${t.title}`, body: `Scheduled ${t.start_time} · ${meta}`, url, whatsapp: !!t.notify_whatsapp }, s, handled);
         }
       }
@@ -121,7 +122,7 @@ export async function tick(now = new Date()) {
             const fireAt = parseLocal(slot).getTime();
             if (fireAt > nowMs || fireAt < parseLocal(t.created_at).getTime()) continue; // future, or before the task existed
             const key = `${sch.type}|${slot}`;
-            if (nowMs - fireAt > GRACE_MS) { if (!isHandled(t.id, key)) markSkipped(t.id, key, staleReason(t, fireAt), t.title); continue; }
+            if (nowMs - fireAt > GRACE_MS) { if (!isHandled(t.id, key)) await markSkipped(t.id, key, staleReason(t, fireAt), t.title); continue; }
             await dispatch({ task_id: t.id, key, title: `${sch.type === 'daily' ? 'Daily' : 'Weekly'} reminder: ${t.title}`, body: `${meta}${t.due_at ? ` · due ${fmtDateTime(t.due_at)}` : ''}`, url, whatsapp: !!t.notify_whatsapp }, s, handled);
           }
         }
@@ -132,9 +133,9 @@ export async function tick(now = new Date()) {
     if (s.digest_time && nowStr.slice(11) >= s.digest_time) {
       const key = `digest|${todayStr}`;
       if (!isHandled(0, key)) {
-        const todays = db.all(`SELECT t.title, t.due_at FROM tasks t WHERE t.status != 'Completed' AND ${TASK_DATE} = ? ${TASK_ORDER}`, todayStr);
-        const overdue = db.all(`SELECT t.title FROM tasks t WHERE ${OVERDUE} AND ${TASK_DATE} < ? ${TASK_ORDER}`, nowStr, todayStr);
-        if (!todays.length && !overdue.length) markSkipped(0, key, 'nothing scheduled today', 'Daily digest');
+        const todays = await db.all(`SELECT t.title, t.due_at FROM tasks t WHERE t.status != 'Completed' AND ${TASK_DATE} = ? ${TASK_ORDER}`, todayStr);
+        const overdue = await db.all(`SELECT t.title FROM tasks t WHERE ${OVERDUE} AND ${TASK_DATE} < ? ${TASK_ORDER}`, nowStr, todayStr);
+        if (!todays.length && !overdue.length) await markSkipped(0, key, 'nothing scheduled today', 'Daily digest');
         else {
           const lines = [
             ...todays.slice(0, 8).map((t) => `• ${t.title}${t.due_at ? ` (${t.due_at.slice(11)})` : ''}`),
@@ -147,11 +148,11 @@ export async function tick(now = new Date()) {
     }
 
     // Daily automatic backup (keeps the 7 most recent).
-    if (s.auto_backup && s.last_backup_date !== todayStr) {
+    if (s.auto_backup && !isRemote && s.last_backup_date !== todayStr) {
       try {
-        createBackup('auto');
+        await createBackup('auto');
         pruneBackups('auto', 7);
-        saveSettings({ last_backup_date: todayStr });
+        await saveSettings({ last_backup_date: todayStr });
       } catch (e) { console.error('[scheduler] auto backup failed:', e.message); }
     }
   } finally {

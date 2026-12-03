@@ -37,8 +37,14 @@ function ResourceEditor({ resource, collections, onClose, defaults = {} }) {
     setFetching(false);
   };
   const save = async () => {
-    const body = { ...f, tags: f.tags.split(',').map((t) => t.trim()).filter(Boolean), collection_id: f.collection_id || null, project_id: f.project_id || null, task_id: f.task_id || null };
-    const r = await mutate(() => (resource ? api.resources.update(resource.id, body) : api.resources.create(body)), resource ? 'Saved' : 'Resource saved');
+    const r = await mutate(async () => {
+      // A typed collection name reuses the collection of that name, or creates it.
+      const name = (f.newCol || '').trim();
+      const same = (c) => c.name.toLowerCase() === name.toLowerCase();
+      const col = name && (collections.find(same) || (await api.collections.create({ name })).find(same));
+      const body = { ...f, tags: f.tags.split(',').map((t) => t.trim()).filter(Boolean), collection_id: (col ? col.id : f.collection_id) || null, project_id: f.project_id || null, task_id: f.task_id || null };
+      return resource?.id ? api.resources.update(resource.id, body) : api.resources.create(body);
+    }, resource ? 'Saved' : 'Resource saved');
     if (r) onClose();
   };
   return (
@@ -62,7 +68,11 @@ function ResourceEditor({ resource, collections, onClose, defaults = {} }) {
         <Field label="Importance"><Select value={f.priority} onChange={(v) => set({ priority: v })} options={PRIORITIES} /></Field>
       </div>
       <div className="grid grid-3">
-        <Field label="Collection"><Select value={f.collection_id ?? ''} onChange={(v) => set({ collection_id: v ? Number(v) : null })} placeholder="None" options={collections.map((c) => [c.id, c.name])} /></Field>
+        <Field label="Collection">
+          {f.newCol != null
+            ? <input className="input" autoFocus value={f.newCol} onChange={(e) => set({ newCol: e.target.value })} maxLength={120} placeholder="New collection name" />
+            : <Select value={f.collection_id ?? ''} onChange={(v) => (v === 'new' ? set({ newCol: '' }) : set({ collection_id: v ? Number(v) : null }))} placeholder="None" options={[...collections.map((c) => [c.id, c.name]), ['new', '+ New collection…']]} />}
+        </Field>
         <Field label="Project"><Select value={f.project_id ?? ''} onChange={(v) => set({ project_id: v ? Number(v) : null })} placeholder="None" options={projects.map((p) => [p.id, p.name])} /></Field>
         <Field label="Task"><Select value={f.task_id ?? ''} onChange={(v) => set({ task_id: v ? Number(v) : null })} placeholder="None" options={tasks.map((t) => [t.id, t.title.length > 50 ? `${t.title.slice(0, 50)}…` : t.title])} /></Field>
       </div>
@@ -89,6 +99,7 @@ export default function Resources() {
   const total = useMemo(() => (collections || []).reduce((n, c) => n + c.count, 0), [collections]);
 
   const addCollection = async () => { if (!newCol.trim()) return; const r = await mutate(() => api.collections.create({ name: newCol.trim() }), 'Collection created'); if (r) setNewCol(''); };
+  const moveTo = (r, id) => mutate(() => api.resources.update(r.id, { collection_id: id }), id ? 'Moved to collection' : 'Removed from collection');
   const setStatusOf = (r, s) => mutate(() => api.resources.update(r.id, { status: s }), s === 'Completed' ? 'Marked completed' : undefined);
 
   return (
@@ -156,6 +167,11 @@ export default function Resources() {
                         { label: 'Edit', icon: 'edit', onClick: () => setEditing(r) },
                         { label: 'Open link', icon: 'external', onClick: () => window.open(r.url, '_blank', 'noopener') },
                         r.status !== 'Completed' && { label: 'Mark completed', icon: 'check', onClick: () => setStatusOf(r, 'Completed') },
+                        'sep',
+                        { heading: 'Collection' },
+                        ...(collections || []).map((c) => ({ label: c.name, icon: c.id === r.collection_id ? 'check' : 'projects', onClick: () => moveTo(r, c.id) })),
+                        r.collection_id && { label: 'Remove from collection', icon: 'x', onClick: () => moveTo(r, null) },
+                        { label: 'New collection…', icon: 'plus', onClick: () => setEditing({ ...r, newCol: '' }) },
                         'sep',
                         { label: 'Delete', icon: 'trash', danger: true, confirm: true, onClick: () => mutate(() => api.resources.remove(r.id), 'Resource deleted') },
                       ]} />

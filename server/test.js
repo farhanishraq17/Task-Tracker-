@@ -8,6 +8,7 @@ import path from 'node:path';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-test-'));
 process.env.DATA_DIR = dir;
 for (const k of ['SMTP_HOST', 'WHATSAPP_PROVIDER']) delete process.env[k]; // integrations off
+for (const k of ['TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN']) process.env[k] = ''; // tests always use a throwaway local file, never the hosted DB (empty value blocks .env from setting it)
 
 const { app } = await import('./index.js');
 const { db, saveSettings } = await import('./db.js');
@@ -21,12 +22,12 @@ let base;
 before(async () => {
   await new Promise((r) => { server = app.listen(0, '127.0.0.1', r); });
   base = `http://127.0.0.1:${server.address().port}`;
-  saveSettings({ channels: { browser: true, desktop: false, email: false, whatsapp: false }, digest_time: '', auto_backup: false });
+  await saveSettings({ channels: { browser: true, desktop: false, email: false, whatsapp: false }, digest_time: '', auto_backup: false });
 });
 after(async () => {
   await new Promise((r) => server.close(r));
   db.close();
-  fs.rmSync(dir, { recursive: true, force: true });
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* Windows may still hold the file; temp dir is harmless */ }
 });
 
 async function api(method, url, body) {
@@ -191,37 +192,37 @@ test('reminder engine: fires once per offset+channel, dedupes, re-arms on resche
   now.setSeconds(0, 0);
   const due = new Date(now.getTime() + 10 * 60000);
   const t = await api('POST', '/api/tasks', { title: 'Submit form', due_at: toLocal(due), reminders: [30, 0] });
-  const rows = () => db.all('SELECT * FROM notification_log WHERE task_id = ? ORDER BY id', t.body.id);
+  const rows = async () => db.all('SELECT * FROM notification_log WHERE task_id = ? ORDER BY id', t.body.id);
 
   await tick(now);
-  assert.equal(rows().length, 1);
-  assert.equal(rows()[0].reminder_key, `due|${toLocal(due)}|30`);
-  assert.equal(rows()[0].channel, 'browser');
-  assert.equal(rows()[0].status, 'skipped'); // no dashboard tab connected
+  assert.equal((await rows()).length, 1);
+  assert.equal((await rows())[0].reminder_key, `due|${toLocal(due)}|30`);
+  assert.equal((await rows())[0].channel, 'browser');
+  assert.equal((await rows())[0].status, 'skipped'); // no dashboard tab connected
   await tick(now);
-  assert.equal(rows().length, 1, 'no duplicate on the next tick');
+  assert.equal((await rows()).length, 1, 'no duplicate on the next tick');
   await tick(new Date(due.getTime() + 60000));
-  assert.equal(rows().length, 2);
-  assert.equal(rows()[1].reminder_key, `due|${toLocal(due)}|0`);
+  assert.equal((await rows()).length, 2);
+  assert.equal((await rows())[1].reminder_key, `due|${toLocal(due)}|0`);
 
   const due2 = new Date(now.getTime() + 20 * 60000);
   await api('PATCH', `/api/tasks/${t.body.id}`, { due_at: toLocal(due2) });
   await tick(now);
-  assert.equal(rows().length, 3, 'rescheduling re-arms reminders');
-  assert.ok(rows()[2].reminder_key.includes(toLocal(due2)));
+  assert.equal((await rows()).length, 3, 'rescheduling re-arms reminders');
+  assert.ok((await rows())[2].reminder_key.includes(toLocal(due2)));
 
   const old = await api('POST', '/api/tasks', { title: 'Old', due_at: toLocal(new Date(now.getTime() - 2 * 86400e3)), reminders: [0] });
   await tick(now);
-  const oldRows = db.all('SELECT channel, status, detail FROM notification_log WHERE task_id = ?', old.body.id);
+  const oldRows = await db.all('SELECT channel, status, detail FROM notification_log WHERE task_id = ?', old.body.id);
   assert.equal(oldRows.length, 1, 'one row marks a stale reminder as handled for every channel');
   assert.equal(oldRows[0].channel, 'all');
   assert.ok(oldRows[0].status === 'skipped' && /already in the past/.test(oldRows[0].detail));
   await tick(now);
-  assert.equal(db.all('SELECT 1 FROM notification_log WHERE task_id = ?', old.body.id).length, 1, 'stale reminder is not re-logged');
+  assert.equal((await db.all('SELECT 1 FROM notification_log WHERE task_id = ?', old.body.id)).length, 1, 'stale reminder is not re-logged');
 
   await api('PATCH', `/api/tasks/${t.body.id}`, { status: 'Completed' });
   await tick(new Date(due2.getTime() + 60000));
-  assert.equal(rows().length, 3, 'completed tasks never fire');
+  assert.equal((await rows()).length, 3, 'completed tasks never fire');
 });
 
 test('scheduled reminders: daily fires once per time, weekly only on its weekday, validation', async () => {
@@ -234,17 +235,17 @@ test('scheduled reminders: daily fires once per time, weekly only on its weekday
   const t = await api('POST', '/api/tasks', { title: 'Hydrate', schedules: [{ type: 'daily', times: [hhmm, earlier] }, { type: 'weekly', weekday: dow, time: hhmm }, { type: 'weekly', weekday: (dow + 1) % 7, time: hhmm }] });
   assert.equal(t.status, 201);
   assert.equal(t.body.schedules.length, 3);
-  const keys = () => db.all('SELECT reminder_key FROM notification_log WHERE task_id = ? ORDER BY id', t.body.id).map((r) => r.reminder_key);
+  const keys = async () => (await db.all('SELECT reminder_key FROM notification_log WHERE task_id = ? ORDER BY id', t.body.id)).map((r) => r.reminder_key);
   await tick(now);
-  assert.deepEqual(keys(), [], 'nothing due yet');
+  assert.deepEqual(await keys(), [], 'nothing due yet');
   const later = new Date(slot.getTime() + 60000);
   await tick(later);
-  assert.deepEqual([...keys()].sort(), [`daily|${toLocal(slot)}`, `weekly|${toLocal(slot)}`]);
+  assert.deepEqual([...(await keys())].sort(), [`daily|${toLocal(slot)}`, `weekly|${toLocal(slot)}`]);
   await tick(later);
-  assert.equal(keys().length, 2, 'no duplicates on the next tick');
+  assert.equal((await keys()).length, 2, 'no duplicates on the next tick');
   await api('PATCH', `/api/tasks/${t.body.id}`, { status: 'Completed' });
   await tick(new Date(later.getTime() + 60000));
-  assert.equal(keys().length, 2, 'completed tasks stop reminding');
+  assert.equal((await keys()).length, 2, 'completed tasks stop reminding');
   assert.equal((await api('POST', '/api/tasks', { title: 'x', schedules: [{ type: 'daily', times: [] }] })).status, 400);
   assert.equal((await api('POST', '/api/tasks', { title: 'x', schedules: [{ type: 'weekly', weekday: 9, time: '09:00' }] })).status, 400);
   assert.equal((await api('POST', '/api/tasks', { title: 'x', schedules: [{ type: 'monthly' }] })).status, 400);
@@ -256,16 +257,16 @@ test('export/import: re-importing an export adds nothing; new rows merge; invali
   const exp = await api('GET', '/api/data/export.json');
   assert.equal(exp.status, 200);
   assert.ok(exp.body.tasks.length >= 3);
-  const before = db.get('SELECT COUNT(*) AS n FROM tasks').n;
+  const before = (await db.get('SELECT COUNT(*) AS n FROM tasks')).n;
   const imp = await api('POST', '/api/data/import', exp.body);
   assert.equal(imp.status, 200);
   assert.equal(imp.body.tasks, 0);
-  assert.equal(db.get('SELECT COUNT(*) AS n FROM tasks').n, before);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM tasks')).n, before);
   const fresh = await api('POST', '/api/data/import', { tasks: [{ title: 'Imported', created_at: '2020-01-01T10:00', subtasks: [{ title: 'a' }], priority: 'Low' }] });
   assert.equal(fresh.body.tasks, 1);
   assert.equal(fresh.body.subtasks, 1);
   assert.equal((await api('POST', '/api/data/import', { tasks: [{ title: 'Bad', due_at: 'nope' }] })).status, 400);
-  assert.equal(db.get("SELECT COUNT(*) AS n FROM tasks WHERE title = 'Bad'").n, 0);
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM tasks WHERE title = 'Bad'")).n, 0);
   const csvRes = await fetch(`${base}/api/data/export/tasks.csv`);
   assert.equal(csvRes.status, 200);
   assert.match(await csvRes.text(), /Imported/);
@@ -322,4 +323,24 @@ test('settings: defaults, update, integration status, notification log', async (
   assert.equal((await api('PUT', '/api/settings', { weekly_goal: -1 })).status, 400);
   const log = await api('GET', '/api/settings/notifications');
   assert.ok(Array.isArray(log.body) && log.body.length > 0);
+});
+
+test('login: gate, wrong password, session cookie, logout', async () => {
+  process.env.AUTH_PASSWORD = 'correct horse';
+  try {
+    assert.equal((await api('GET', '/api/tasks')).status, 401);
+    assert.equal((await api('GET', '/api/auth/status')).body.authed, false);
+    assert.equal((await api('POST', '/api/auth/login', { password: 'nope' })).status, 401);
+    const res = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'correct horse' }) });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get('set-cookie').split(';')[0];
+    assert.match(res.headers.get('set-cookie'), /HttpOnly/);
+    const authed = (url) => fetch(base + url, { headers: { cookie } }).then((r) => r.status);
+    assert.equal(await authed('/api/tasks'), 200);
+    assert.equal(await authed('/files/none.txt'), 404, 'files pass the gate too');
+    const [exp] = decodeURIComponent(cookie.split('=')[1]).split('.');
+    assert.equal(await fetch(base + '/api/tasks', { headers: { cookie: 'pcc_session=' + exp + '.forged' } }).then((r) => r.status), 401, 'forged signature rejected');
+    process.env.AUTH_PASSWORD = 'changed';
+    assert.equal(await authed('/api/tasks'), 401, 'changing the password logs everyone out');
+  } finally { delete process.env.AUTH_PASSWORD; }
 });

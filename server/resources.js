@@ -13,12 +13,12 @@ export function hydrateResources(rows) {
   return rows;
 }
 
-const getResource = (id) => {
-  const r = db.get(`${RESOURCE_SELECT} WHERE r.id = ?`, id);
+const getResource = async (id) => {
+  const r = await db.get(`${RESOURCE_SELECT} WHERE r.id = ?`, id);
   return r ? hydrateResources([r])[0] : null;
 };
 
-function clean(body, create = false) {
+async function clean(body, create = false) {
   if (!body || typeof body !== 'object') throw bad('Request body must be a JSON object');
   const out = {};
   if (create || 'url' in body) {
@@ -43,7 +43,7 @@ function clean(body, create = false) {
     if (!(f in body)) continue;
     if (body[f] == null || body[f] === '') { out[f] = null; continue; }
     const id = Number(body[f]);
-    if (!Number.isInteger(id) || !db.get(`SELECT 1 FROM ${table} WHERE id = ?`, id)) throw bad(`${label} not found`);
+    if (!Number.isInteger(id) || !await db.get(`SELECT 1 FROM ${table} WHERE id = ?`, id)) throw bad(`${label} not found`);
     out[f] = id;
   }
   return out;
@@ -145,7 +145,7 @@ export async function fetchMetadata(url) {
 // ---------- routes ----------
 export const resources = Router();
 
-resources.get('/', (req, res) => {
+resources.get('/', async (req, res) => {
   const q = req.query;
   const where = [];
   const params = [];
@@ -158,12 +158,12 @@ resources.get('/', (req, res) => {
   if (q.tag) { where.push('r.tags LIKE ?'); params.push(`%${JSON.stringify(String(q.tag).toLowerCase())}%`); }
   const sql = `${RESOURCE_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
     ORDER BY (r.status = 'Completed'), CASE r.priority WHEN 'Critical' THEN 0 WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END, r.id DESC LIMIT ?`;
-  res.json(hydrateResources(db.all(sql, ...params, Math.min(Number(q.limit) || 1000, 5000))));
+  res.json(hydrateResources(await db.all(sql, ...params, Math.min(Number(q.limit) || 1000, 5000))));
 });
 
-resources.get('/tags', (req, res) => {
+resources.get('/tags', async (req, res) => {
   const counts = new Map();
-  for (const row of db.all('SELECT tags FROM resources')) for (const t of parseJson(row.tags, [])) counts.set(t, (counts.get(t) || 0) + 1);
+  for (const row of await db.all('SELECT tags FROM resources')) for (const t of parseJson(row.tags, [])) counts.set(t, (counts.get(t) || 0) + 1);
   res.json([...counts].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)));
 });
 
@@ -179,63 +179,63 @@ resources.post('/metadata', async (req, res) => {
   }
 });
 
-resources.post('/', (req, res) => {
-  const v = clean(req.body, true);
+resources.post('/', async (req, res) => {
+  const v = await clean(req.body, true);
   const now = nowLocal();
   const category = v.category ?? guessCategory(new URL(v.url));
   const status = v.status ?? (['Video', 'Playlist', 'Course'].includes(category) ? 'To Watch' : 'To Read');
-  const result = db.run(`INSERT INTO resources (title, url, description, category, tags, status, priority, thumbnail, site_name, collection_id, task_id, project_id, completed_at, created_at, updated_at)
+  const result = await db.run(`INSERT INTO resources (title, url, description, category, tags, status, priority, thumbnail, site_name, collection_id, task_id, project_id, completed_at, created_at, updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     v.title || new URL(v.url).hostname.replace(/^www\./, ''), v.url, v.description ?? '', category, v.tags ?? '[]', status, v.priority ?? 'Medium',
     v.thumbnail ?? null, v.site_name ?? null, v.collection_id ?? null, v.task_id ?? null, v.project_id ?? null, status === 'Completed' ? now : null, now, now);
-  res.status(201).json(getResource(Number(result.lastInsertRowid)));
+  res.status(201).json(await getResource(Number(result.lastInsertRowid)));
 });
 
-resources.patch('/:id', (req, res) => {
+resources.patch('/:id', async (req, res) => {
   const id = idParam(req.params.id);
-  const existing = getResource(id);
+  const existing = await getResource(id);
   if (!existing) throw bad('Resource not found', 404);
-  const v = clean(req.body);
+  const v = await clean(req.body);
   if (v.status && v.status !== existing.status) v.completed_at = v.status === 'Completed' ? nowLocal() : null;
   if ('title' in v && !v.title) delete v.title; // never blank a title
   const keys = Object.keys(v);
-  if (keys.length) db.run(`UPDATE resources SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => v[k]), nowLocal(), id);
-  res.json(getResource(id));
+  if (keys.length) await db.run(`UPDATE resources SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => v[k]), nowLocal(), id);
+  res.json(await getResource(id));
 });
 
-resources.delete('/:id', (req, res) => {
-  if (!db.run('DELETE FROM resources WHERE id = ?', idParam(req.params.id)).changes) throw bad('Resource not found', 404);
+resources.delete('/:id', async (req, res) => {
+  if (!(await db.run('DELETE FROM resources WHERE id = ?', idParam(req.params.id))).changes) throw bad('Resource not found', 404);
   res.json({ ok: true });
 });
 
 // ---------- collections ----------
 export const collections = Router();
 
-const collectionRows = () => db.all(`SELECT c.*, (SELECT COUNT(*) FROM resources r WHERE r.collection_id = c.id) AS count,
+const collectionRows = async () => await db.all(`SELECT c.*, (SELECT COUNT(*) FROM resources r WHERE r.collection_id = c.id) AS count,
   (SELECT COUNT(*) FROM resources r WHERE r.collection_id = c.id AND r.status = 'Completed') AS done FROM collections c ORDER BY c.name`);
 
-collections.get('/', (req, res) => res.json(collectionRows()));
+collections.get('/', async (req, res) => res.json(await collectionRows()));
 
-collections.post('/', (req, res) => {
+collections.post('/', async (req, res) => {
   const name = text(req.body?.name, 120, 'Collection name').trim();
   if (!name) throw bad('Collection name is required');
-  if (db.get('SELECT 1 FROM collections WHERE name = ? COLLATE NOCASE', name)) throw bad('A collection with that name already exists');
-  db.run('INSERT INTO collections (name, description, created_at) VALUES (?,?,?)', name, text(req.body?.description, 2000, 'Description'), nowLocal());
-  res.status(201).json(collectionRows());
+  if (await db.get('SELECT 1 FROM collections WHERE name = ? COLLATE NOCASE', name)) throw bad('A collection with that name already exists');
+  await db.run('INSERT INTO collections (name, description, created_at) VALUES (?,?,?)', name, text(req.body?.description, 2000, 'Description'), nowLocal());
+  res.status(201).json(await collectionRows());
 });
 
-collections.patch('/:id', (req, res) => {
+collections.patch('/:id', async (req, res) => {
   const id = idParam(req.params.id);
-  const c = db.get('SELECT * FROM collections WHERE id = ?', id);
+  const c = await db.get('SELECT * FROM collections WHERE id = ?', id);
   if (!c) throw bad('Collection not found', 404);
   const name = 'name' in (req.body || {}) ? text(req.body.name, 120, 'Collection name').trim() : c.name;
   if (!name) throw bad('Collection name is required');
-  if (db.get('SELECT 1 FROM collections WHERE name = ? COLLATE NOCASE AND id != ?', name, id)) throw bad('A collection with that name already exists');
-  db.run('UPDATE collections SET name = ?, description = ? WHERE id = ?', name, 'description' in (req.body || {}) ? text(req.body.description, 2000, 'Description') : c.description, id);
-  res.json(collectionRows());
+  if (await db.get('SELECT 1 FROM collections WHERE name = ? COLLATE NOCASE AND id != ?', name, id)) throw bad('A collection with that name already exists');
+  await db.run('UPDATE collections SET name = ?, description = ? WHERE id = ?', name, 'description' in (req.body || {}) ? text(req.body.description, 2000, 'Description') : c.description, id);
+  res.json(await collectionRows());
 });
 
-collections.delete('/:id', (req, res) => {
-  if (!db.run('DELETE FROM collections WHERE id = ?', idParam(req.params.id)).changes) throw bad('Collection not found', 404);
-  res.json(collectionRows()); // resources keep existing with collection_id = NULL
+collections.delete('/:id', async (req, res) => {
+  if (!(await db.run('DELETE FROM collections WHERE id = ?', idParam(req.params.id))).changes) throw bad('Collection not found', 404);
+  res.json(await collectionRows()); // resources keep existing with collection_id = NULL
 });

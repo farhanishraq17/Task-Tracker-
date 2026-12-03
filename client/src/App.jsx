@@ -1,8 +1,9 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { AppProvider, useApp, useHash } from './store.jsx';
 import { api } from './api.js';
 import { Icon } from './components/ui.jsx';
 import { Sprite } from './components/pixel.jsx';
+import Login from './components/Login.jsx';
 import TaskEditor from './components/TaskEditor.jsx';
 import Home from './pages/Home.jsx';
 import Dashboard from './pages/Dashboard.jsx';
@@ -27,6 +28,15 @@ const NAV = [
 const LOGO = ['########', '#......#', '#.....##', '#.#..#.#', '#.##.#.#', '#..#...#', '#......#', '########'];
 
 export default function App() {
+  const [auth, setAuth] = useState(null); // { required, authed, misconfigured }
+  const check = () => api.auth.status().then(setAuth).catch(() => setAuth({ authed: true })); // unreachable server: let Shell show its own error
+  useEffect(() => {
+    check();
+    window.addEventListener('auth-required', check);
+    return () => window.removeEventListener('auth-required', check);
+  }, []);
+  if (!auth) return <div className="loading-screen"><span className="loading-text">Loading</span></div>;
+  if (!auth.authed) return <Login onDone={check} misconfigured={auth.misconfigured} />;
   return <AppProvider><Shell /></AppProvider>;
 }
 

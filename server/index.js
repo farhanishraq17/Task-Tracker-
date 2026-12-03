@@ -3,7 +3,9 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FILES_DIR, DB_PATH, getSettings, db } from './db.js';
+import files from './files.js';
+import auth, { requireAuth } from './auth.js';
+import { DB_PATH, isRemote, getSettings, db } from './db.js';
 import { applyTimezone, nowLocal } from './time.js';
 import tasks from './tasks.js';
 import projects from './projects.js';
@@ -18,11 +20,15 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1'; // local-only by default
 const DIST = fileURLToPath(new URL('../client/dist/', import.meta.url));
 
-applyTimezone(getSettings().timezone);
+applyTimezone((await getSettings()).timezone);
 
 export const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', 1); // Vercel: real client IP and https detection
 app.use(express.json({ limit: '50mb' }));
+
+app.use('/api/auth', auth);
+app.use(['/api', '/files'], requireAuth); // everything below needs the login (when AUTH_PASSWORD is set)
 
 app.use('/api/tasks', tasks);
 app.use('/api/projects', projects);
@@ -34,7 +40,7 @@ app.use('/api', insights); // /api/dashboard, /api/insights, /api/calendar
 app.get('/api/events', sseHandler);
 app.use('/api', (req, res) => res.status(404).json({ error: `No API route for ${req.method} ${req.path}` }));
 
-app.use('/files', express.static(FILES_DIR));
+app.use('/files', files);
 app.use(express.static(DIST));
 app.get(/.*/, (req, res) => {
   const index = path.join(DIST, 'index.html');
@@ -54,7 +60,7 @@ if (isMain) {
   app.listen(PORT, HOST, () => {
     console.log(`\n  Productivity Command Center`);
     console.log(`  → http://localhost:${PORT}`);
-    console.log(`  Database: ${DB_PATH}`);
+    console.log(`  Database: ${isRemote ? 'Turso (hosted)' : DB_PATH}`);
     console.log(`  Timezone: ${process.env.TZ} (server time ${nowLocal().replace('T', ' ')})`);
     console.log(`  Email: ${emailConfigured() ? 'configured' : 'not configured'} · WhatsApp: ${whatsappConfigured() ? `configured (${process.env.WHATSAPP_PROVIDER})` : 'not configured'}`);
     console.log(`  Reminder engine: running (checks every 30s)\n`);

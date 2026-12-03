@@ -1,7 +1,7 @@
 import express, { Router } from 'express';
-import fs from 'node:fs';
 import path from 'node:path';
-import { db, getSettings, bad, text, oneOf, idParam, parseJson, FILES_DIR, activityTypes, defaultCategory } from './db.js';
+import { db, getSettings, bad, text, oneOf, idParam, parseJson, activityTypes, defaultCategory } from './db.js';
+import { saveFile, removeFile } from './files.js';
 import { nowLocal, today, addDays, addMonths, parseLocal, isDate, isTime, isDateTime, weekStart, daysBetween } from './time.js';
 
 export const PRIORITIES = ['Critical', 'High', 'Medium', 'Low'];
@@ -20,7 +20,7 @@ const COLS = ['title', 'notes', 'scheduled_date', 'start_time', 'due_at', 'prior
   'recurrence', 'reminders', 'schedules', 'links', 'notify_whatsapp', 'sort_order', 'completed_at', 'created_at', 'updated_at'];
 
 /** Attach subtasks/attachments and parse JSON columns. Mutates and returns the rows. */
-export function hydrate(tasks) {
+export async function hydrate(tasks) {
   if (!tasks.length) return tasks;
   const ids = tasks.map((t) => t.id);
   const ph = ids.map(() => '?').join(',');
@@ -35,21 +35,21 @@ export function hydrate(tasks) {
     t.notify_whatsapp = !!t.notify_whatsapp;
     by.set(t.id, t);
   }
-  for (const s of db.all(`SELECT * FROM subtasks WHERE task_id IN (${ph}) ORDER BY sort_order, id`, ...ids)) by.get(s.task_id).subtasks.push({ ...s, done: !!s.done });
-  for (const a of db.all(`SELECT * FROM attachments WHERE task_id IN (${ph}) ORDER BY id`, ...ids)) by.get(a.task_id).attachments.push(a);
+  for (const s of await db.all(`SELECT * FROM subtasks WHERE task_id IN (${ph}) ORDER BY sort_order, id`, ...ids)) by.get(s.task_id).subtasks.push({ ...s, done: !!s.done });
+  for (const a of await db.all(`SELECT * FROM attachments WHERE task_id IN (${ph}) ORDER BY id`, ...ids)) by.get(a.task_id).attachments.push(a);
   return tasks;
 }
 
-export function getTask(id) {
-  const t = db.get(`${TASK_SELECT} WHERE t.id = ?`, id);
-  return t ? hydrate([t])[0] : null;
+export async function getTask(id) {
+  const t = await db.get(`${TASK_SELECT} WHERE t.id = ?`, id);
+  return t ? (await hydrate([t]))[0] : null;
 }
 
 /** Insert a task row (plain column values, JSON already stringified) plus optional subtasks. Returns new id. */
-export function insertTask(row, subtasks = []) {
-  const r = db.run(`INSERT INTO tasks (${COLS.join(',')}) VALUES (${COLS.map(() => '?').join(',')})`, ...COLS.map((c) => row[c] ?? null));
+export async function insertTask(row, subtasks = []) {
+  const r = await db.run(`INSERT INTO tasks (${COLS.join(',')}) VALUES (${COLS.map(() => '?').join(',')})`, ...COLS.map((c) => row[c] ?? null));
   const id = Number(r.lastInsertRowid);
-  subtasks.forEach((s, i) => db.run('INSERT INTO subtasks (task_id, title, done, sort_order) VALUES (?,?,?,?)', id, String(s.title).slice(0, 500), s.done ? 1 : 0, s.sort_order ?? i));
+  for (const [i, s] of subtasks.entries()) await db.run('INSERT INTO subtasks (task_id, title, done, sort_order) VALUES (?,?,?,?)', id, String(s.title).slice(0, 500), s.done ? 1 : 0, s.sort_order ?? i);
   return id;
 }
 
@@ -64,23 +64,23 @@ const toRow = (t, overrides = {}) => ({
   ...overrides,
 });
 
-const touch = (id) => db.run('UPDATE tasks SET updated_at = ? WHERE id = ?', nowLocal(), id);
+const touch = async (id) => await db.run('UPDATE tasks SET updated_at = ? WHERE id = ?', nowLocal(), id);
 
 /** Replace a task's subtasks with `list` ([{id?, title, done}] or strings); existing ids are updated, missing ones deleted. */
-function syncSubtasks(taskId, list) {
+async function syncSubtasks(taskId, list) {
   const keep = [];
-  list.forEach((s, i) => {
+  for (const [i, s] of list.entries()) {
     const title = text(typeof s === 'string' ? s : s?.title, 500, 'Subtask title').trim();
-    if (!title) return;
+    if (!title) continue;
     const done = s?.done ? 1 : 0;
-    if (Number.isInteger(s?.id) && db.get('SELECT 1 FROM subtasks WHERE id = ? AND task_id = ?', s.id, taskId)) {
-      db.run('UPDATE subtasks SET title = ?, done = ?, sort_order = ? WHERE id = ?', title, done, i, s.id);
+    if (Number.isInteger(s?.id) && await db.get('SELECT 1 FROM subtasks WHERE id = ? AND task_id = ?', s.id, taskId)) {
+      await db.run('UPDATE subtasks SET title = ?, done = ?, sort_order = ? WHERE id = ?', title, done, i, s.id);
       keep.push(s.id);
     } else {
-      keep.push(Number(db.run('INSERT INTO subtasks (task_id, title, done, sort_order) VALUES (?,?,?,?)', taskId, title, done, i).lastInsertRowid));
+      keep.push(Number((await db.run('INSERT INTO subtasks (task_id, title, done, sort_order) VALUES (?,?,?,?)', taskId, title, done, i)).lastInsertRowid));
     }
-  });
-  db.run(`DELETE FROM subtasks WHERE task_id = ? ${keep.length ? `AND id NOT IN (${keep.map(() => '?').join(',')})` : ''}`, taskId, ...keep);
+  }
+  await db.run(`DELETE FROM subtasks WHERE task_id = ? ${keep.length ? `AND id NOT IN (${keep.map(() => '?').join(',')})` : ''}`, taskId, ...keep);
 }
 
 // ---------- validation ----------
@@ -114,7 +114,7 @@ export function cleanSchedules(list) {
 }
 
 /** Validate/coerce a request body into column values. Unknown keys are ignored. */
-export function clean(body, { create = false } = {}) {
+export async function clean(body, { create = false } = {}) {
   if (!body || typeof body !== 'object') throw bad('Request body must be a JSON object');
   const out = {};
   if (create || 'title' in body) {
@@ -136,13 +136,13 @@ export function clean(body, { create = false } = {}) {
     out.due_at = body.due_at || null;
   }
   if ('priority' in body) out.priority = oneOf(body.priority, PRIORITIES, 'Priority');
-  if ('category' in body) out.category = oneOf(body.category, activityTypes().map((t) => t.name), 'Activity type');
+  if ('category' in body) out.category = oneOf(body.category, (await activityTypes()).map((t) => t.name), 'Activity type');
   if ('status' in body) out.status = oneOf(body.status, STATUSES, 'Status');
   if ('project_id' in body) {
     if (body.project_id == null || body.project_id === '') out.project_id = null;
     else {
       const id = Number(body.project_id);
-      if (!Number.isInteger(id) || !db.get('SELECT 1 FROM projects WHERE id = ?', id)) throw bad('Project not found');
+      if (!Number.isInteger(id) || !await db.get('SELECT 1 FROM projects WHERE id = ?', id)) throw bad('Project not found');
       out.project_id = id;
     }
   }
@@ -192,13 +192,13 @@ export function nextOccurrence(rec, base, notBefore) {
 }
 
 /** Create the following occurrence of a completed recurring task. Returns the new hydrated task or null. */
-export function spawnNext(task) {
+export async function spawnNext(task) {
   const base = task.scheduled_date || task.due_at?.slice(0, 10);
   if (!task.recurrence || !base) return null;
   const next = nextOccurrence(task.recurrence, base, today());
   const shift = daysBetween(base, next);
   const now = nowLocal();
-  const id = insertTask(toRow(task, {
+  const id = await insertTask(toRow(task, {
     scheduled_date: task.scheduled_date ? next : null,
     due_at: task.due_at ? addDays(task.due_at.slice(0, 10), shift) + task.due_at.slice(10) : null,
     status: 'Not Started',
@@ -206,13 +206,13 @@ export function spawnNext(task) {
     created_at: now,
     updated_at: now,
   }), task.subtasks.map((s) => ({ ...s, done: false })));
-  return getTask(id);
+  return await getTask(id);
 }
 
 // ---------- routes ----------
 const r = Router();
 
-r.get('/', (req, res) => {
+r.get('/', async (req, res) => {
   const q = req.query;
   const where = [];
   const params = [];
@@ -233,138 +233,138 @@ r.get('/', (req, res) => {
   for (const f of ['status', 'category', 'priority']) if (q[f]) { where.push(`t.${f} = ?`); params.push(String(q[f])); }
   if (q.q) { where.push('(t.title LIKE ? OR t.notes LIKE ?)'); params.push(`%${q.q}%`, `%${q.q}%`); }
   const limit = Math.min(Number(q.limit) || 1000, 5000);
-  res.json(hydrate(db.all(`${TASK_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ${TASK_ORDER} LIMIT ?`, ...params, limit)));
+  res.json(await hydrate(await db.all(`${TASK_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ${TASK_ORDER} LIMIT ?`, ...params, limit)));
 });
 
-r.post('/', (req, res) => {
-  const s = getSettings();
-  const t = clean(req.body, { create: true });
+r.post('/', async (req, res) => {
+  const s = await getSettings();
+  const t = await clean(req.body, { create: true });
   const now = nowLocal();
   const priority = t.priority ?? s.default_priority;
-  const id = db.tx(() => insertTask({
+  const id = await db.tx(async () => await insertTask({
     ...t,
     notes: t.notes ?? '',
     priority,
-    category: t.category ?? defaultCategory(),
+    category: t.category ?? await defaultCategory(),
     status: t.status ?? 'Not Started',
     links: t.links ?? '[]',
     notify_whatsapp: t.notify_whatsapp ?? (PRIO_RANK[priority] <= PRIO_RANK[s.whatsapp_min_priority] ? 1 : 0),
-    sort_order: db.get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM tasks').n,
+    sort_order: (await db.get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM tasks')).n,
     completed_at: t.status === 'Completed' ? now : null,
     created_at: now,
     updated_at: now,
   }, (Array.isArray(req.body.subtasks) ? req.body.subtasks : [])
     .map((st) => (typeof st === 'string' ? { title: st } : st))
     .filter((st) => st && typeof st.title === 'string' && st.title.trim())));
-  res.status(201).json(getTask(id));
+  res.status(201).json(await getTask(id));
 });
 
-r.put('/reorder', (req, res) => {
+r.put('/reorder', async (req, res) => {
   const ids = req.body?.ids;
   if (!Array.isArray(ids) || !ids.every(Number.isInteger)) throw bad('ids must be an array of integers');
-  db.tx(() => ids.forEach((id, i) => db.run('UPDATE tasks SET sort_order = ? WHERE id = ?', i, id)));
+  await db.tx(async () => { for (const [i, id] of ids.entries()) await db.run('UPDATE tasks SET sort_order = ? WHERE id = ?', i, id); });
   res.json({ ok: true });
 });
 
-r.get('/:id', (req, res) => {
-  const t = getTask(idParam(req.params.id));
+r.get('/:id', async (req, res) => {
+  const t = await getTask(idParam(req.params.id));
   if (!t) throw bad('Task not found', 404);
   res.json(t);
 });
 
-r.patch('/:id', (req, res) => {
+r.patch('/:id', async (req, res) => {
   const id = idParam(req.params.id);
-  const existing = getTask(id);
+  const existing = await getTask(id);
   if (!existing) throw bad('Task not found', 404);
-  const t = clean(req.body);
+  const t = await clean(req.body);
   const now = nowLocal();
   let next = null;
-  db.tx(() => {
+  await db.tx(async () => {
     if (t.status && t.status !== existing.status) t.completed_at = t.status === 'Completed' ? now : null;
     const keys = Object.keys(t);
-    if (keys.length) db.run(`UPDATE tasks SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => t[k]), now, id);
-    if (Array.isArray(req.body.subtasks)) { syncSubtasks(id, req.body.subtasks); touch(id); }
-    if (t.status === 'Completed' && existing.status !== 'Completed') next = spawnNext(getTask(id));
+    if (keys.length) await db.run(`UPDATE tasks SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => t[k]), now, id);
+    if (Array.isArray(req.body.subtasks)) { await syncSubtasks(id, req.body.subtasks); await touch(id); }
+    if (t.status === 'Completed' && existing.status !== 'Completed') next = await spawnNext(await getTask(id));
   });
-  res.json({ ...getTask(id), next });
+  res.json({ ...(await getTask(id)), next });
 });
 
-r.delete('/:id', (req, res) => {
-  const t = getTask(idParam(req.params.id));
+r.delete('/:id', async (req, res) => {
+  const t = await getTask(idParam(req.params.id));
   if (!t) throw bad('Task not found', 404);
-  for (const a of t.attachments) fs.rmSync(path.join(FILES_DIR, a.stored_name), { force: true });
-  db.run('DELETE FROM tasks WHERE id = ?', t.id);
+  for (const a of t.attachments) await removeFile(a.stored_name);
+  await db.run('DELETE FROM tasks WHERE id = ?', t.id);
   res.json({ ok: true });
 });
 
-r.post('/:id/duplicate', (req, res) => {
-  const t = getTask(idParam(req.params.id));
+r.post('/:id/duplicate', async (req, res) => {
+  const t = await getTask(idParam(req.params.id));
   if (!t) throw bad('Task not found', 404);
   const now = nowLocal();
-  const id = db.tx(() => insertTask(
+  const id = await db.tx(async () => await insertTask(
     toRow(t, { title: `${t.title} (copy)`, status: 'Not Started', completed_at: null, sort_order: t.sort_order + 1, created_at: now, updated_at: now }),
     t.subtasks.map((s) => ({ ...s, done: false })),
   ));
-  res.status(201).json(getTask(id));
+  res.status(201).json(await getTask(id));
 });
 
 // ---- subtasks ----
-r.post('/:id/subtasks', (req, res) => {
+r.post('/:id/subtasks', async (req, res) => {
   const id = idParam(req.params.id);
-  if (!db.get('SELECT 1 FROM tasks WHERE id = ?', id)) throw bad('Task not found', 404);
+  if (!await db.get('SELECT 1 FROM tasks WHERE id = ?', id)) throw bad('Task not found', 404);
   const title = text(req.body?.title, 500, 'Subtask title').trim();
   if (!title) throw bad('Subtask title is required');
-  const n = db.get('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM subtasks WHERE task_id = ?', id).n;
-  db.run('INSERT INTO subtasks (task_id, title, done, sort_order) VALUES (?,?,0,?)', id, title, n);
-  touch(id);
-  res.status(201).json(getTask(id));
+  const n = (await db.get('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM subtasks WHERE task_id = ?', id)).n;
+  await db.run('INSERT INTO subtasks (task_id, title, done, sort_order) VALUES (?,?,0,?)', id, title, n);
+  await touch(id);
+  res.status(201).json(await getTask(id));
 });
 
-r.patch('/:id/subtasks/:sid', (req, res) => {
+r.patch('/:id/subtasks/:sid', async (req, res) => {
   const id = idParam(req.params.id);
   const sid = idParam(req.params.sid);
-  const s = db.get('SELECT * FROM subtasks WHERE id = ? AND task_id = ?', sid, id);
+  const s = await db.get('SELECT * FROM subtasks WHERE id = ? AND task_id = ?', sid, id);
   if (!s) throw bad('Subtask not found', 404);
   const title = 'title' in (req.body || {}) ? text(req.body.title, 500, 'Subtask title').trim() : s.title;
   if (!title) throw bad('Subtask title is required');
   const done = 'done' in (req.body || {}) ? (req.body.done ? 1 : 0) : s.done;
   const order = Number.isInteger(req.body?.sort_order) ? req.body.sort_order : s.sort_order;
-  db.run('UPDATE subtasks SET title = ?, done = ?, sort_order = ? WHERE id = ?', title, done, order, sid);
-  touch(id);
-  res.json(getTask(id));
+  await db.run('UPDATE subtasks SET title = ?, done = ?, sort_order = ? WHERE id = ?', title, done, order, sid);
+  await touch(id);
+  res.json(await getTask(id));
 });
 
-r.delete('/:id/subtasks/:sid', (req, res) => {
+r.delete('/:id/subtasks/:sid', async (req, res) => {
   const id = idParam(req.params.id);
   const sid = idParam(req.params.sid);
-  if (!db.run('DELETE FROM subtasks WHERE id = ? AND task_id = ?', sid, id).changes) throw bad('Subtask not found', 404);
-  touch(id);
-  res.json(getTask(id));
+  if (!(await db.run('DELETE FROM subtasks WHERE id = ? AND task_id = ?', sid, id)).changes) throw bad('Subtask not found', 404);
+  await touch(id);
+  res.json(await getTask(id));
 });
 
 // ---- attachments (raw body upload; filename in x-filename header) ----
-r.post('/:id/attachments', express.raw({ type: () => true, limit: '200mb' }), (req, res) => {
+r.post('/:id/attachments', express.raw({ type: () => true, limit: '200mb' }), async (req, res) => {
   const id = idParam(req.params.id);
-  if (!db.get('SELECT 1 FROM tasks WHERE id = ?', id)) throw bad('Task not found', 404);
+  if (!await db.get('SELECT 1 FROM tasks WHERE id = ?', id)) throw bad('Task not found', 404);
   if (!Buffer.isBuffer(req.body) || !req.body.length) throw bad('Empty upload');
   let raw = req.get('x-filename') || 'file';
   try { raw = decodeURIComponent(raw); } catch { /* keep raw */ }
   const filename = path.basename(raw).replace(/[^\w.\- ()[\]]/g, '_').slice(0, 150) || 'file';
   const stored = `${id}-${Date.now()}-${filename}`;
-  fs.writeFileSync(path.join(FILES_DIR, stored), req.body);
-  db.run('INSERT INTO attachments (task_id, filename, stored_name, size, created_at) VALUES (?,?,?,?,?)', id, filename, stored, req.body.length, nowLocal());
-  touch(id);
-  res.status(201).json(getTask(id));
+  await saveFile(stored, req.body);
+  await db.run('INSERT INTO attachments (task_id, filename, stored_name, size, created_at) VALUES (?,?,?,?,?)', id, filename, stored, req.body.length, nowLocal());
+  await touch(id);
+  res.status(201).json(await getTask(id));
 });
 
-r.delete('/:id/attachments/:aid', (req, res) => {
+r.delete('/:id/attachments/:aid', async (req, res) => {
   const id = idParam(req.params.id);
-  const a = db.get('SELECT * FROM attachments WHERE id = ? AND task_id = ?', idParam(req.params.aid), id);
+  const a = await db.get('SELECT * FROM attachments WHERE id = ? AND task_id = ?', idParam(req.params.aid), id);
   if (!a) throw bad('Attachment not found', 404);
-  fs.rmSync(path.join(FILES_DIR, a.stored_name), { force: true });
-  db.run('DELETE FROM attachments WHERE id = ?', a.id);
-  touch(id);
-  res.json(getTask(id));
+  await removeFile(a.stored_name);
+  await db.run('DELETE FROM attachments WHERE id = ?', a.id);
+  await touch(id);
+  res.json(await getTask(id));
 });
 
 export default r;

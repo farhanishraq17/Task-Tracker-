@@ -7,6 +7,13 @@ import { fmtBytes } from '../lib/dates.js';
 
 const ZONES = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return ['Asia/Dhaka', 'Asia/Kolkata', 'Asia/Singapore', 'Asia/Tokyo', 'Asia/Dubai', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles', 'Australia/Sydney', 'UTC']; } })();
 
+function LogoutButton() {
+  const [required, setRequired] = useState(false);
+  useEffect(() => { api.auth.status().then((s) => setRequired(s.required)).catch(() => {}); }, []);
+  if (!required) return null;
+  return <button className="btn" onClick={async () => { await api.auth.logout(); window.dispatchEvent(new Event('auth-required')); }}>Log out</button>;
+}
+
 function Setting({ title, desc, children }) {
   return <div className="setting"><div className="info"><b>{title}</b>{desc && <span>{desc}</span>}</div><div className="ctl">{children}</div></div>;
 }
@@ -184,6 +191,7 @@ export default function Settings() {
               )}
             </details>
           </section>
+          <LogoutButton />
           <p className="muted small">Database: data/app.db (SQLite) · Attachments: data/files · Secrets live only in .env.</p>
         </div>
       </div>

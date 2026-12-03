@@ -42,8 +42,8 @@ export function validateSettings(p) {
   return out;
 }
 
-const full = () => ({
-  ...getSettings(),
+const full = async () => ({
+  ...(await getSettings()),
   integrations: {
     email: notify.emailConfigured(),
     email_to: notify.emailConfigured() ? (process.env.EMAIL_TO || process.env.SMTP_USER) : null,
@@ -57,17 +57,17 @@ const full = () => ({
 
 const r = Router();
 
-r.get('/', (req, res) => res.json(full()));
+r.get('/', async (req, res) => res.json(await full()));
 
-r.put('/', (req, res) => {
+r.put('/', async (req, res) => {
   const patch = validateSettings(req.body);
-  saveSettings(patch);
+  await saveSettings(patch);
   if (patch.timezone) applyTimezone(patch.timezone);
-  res.json(full());
+  res.json(await full());
 });
 
 /** Replace the activity-type list. Renamed types carry their tasks along; tasks of removed types fall back to "Other". */
-r.put('/activity-types', (req, res) => {
+r.put('/activity-types', async (req, res) => {
   const list = req.body;
   if (!Array.isArray(list) || !list.length) throw bad('Keep at least one activity type');
   if (list.length > 40) throw bad('That is a lot of activity types — keep it under 40');
@@ -81,17 +81,17 @@ r.put('/activity-types', (req, res) => {
     const id = typeof t?.id === 'string' && /^[\w-]{1,40}$/.test(t.id) ? t.id : `t${Date.now().toString(36)}${i}`;
     return { id, name, color };
   });
-  db.tx(() => {
-    for (const prev of getSettings().activity_types) {
+  await db.tx(async () => {
+    for (const prev of (await getSettings()).activity_types) {
       const next = clean.find((t) => t.id === prev.id);
-      if (next && next.name !== prev.name) db.run('UPDATE tasks SET category = ? WHERE category = ?', next.name, prev.name);
+      if (next && next.name !== prev.name) await db.run('UPDATE tasks SET category = ? WHERE category = ?', next.name, prev.name);
     }
     const names = clean.map((t) => t.name);
     const fallback = (clean.find((t) => t.name === 'Other') || clean[0]).name;
-    db.run(`UPDATE tasks SET category = ? WHERE category NOT IN (${names.map(() => '?').join(',')})`, fallback, ...names);
-    saveSettings({ activity_types: clean });
+    await db.run(`UPDATE tasks SET category = ? WHERE category NOT IN (${names.map(() => '?').join(',')})`, fallback, ...names);
+    await saveSettings({ activity_types: clean });
   });
-  res.json(full());
+  res.json(await full());
 });
 
 r.post('/test/:channel', async (req, res) => {
@@ -110,8 +110,8 @@ r.post('/test/:channel', async (req, res) => {
   res.json({ ok: true });
 });
 
-r.get('/notifications', (req, res) => {
-  res.json(db.all('SELECT * FROM notification_log ORDER BY id DESC LIMIT ?', Math.min(Number(req.query.limit) || 60, 500)));
+r.get('/notifications', async (req, res) => {
+  res.json(await db.all('SELECT * FROM notification_log ORDER BY id DESC LIMIT ?', Math.min(Number(req.query.limit) || 60, 500)));
 });
 
 export default r;

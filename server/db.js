@@ -1,12 +1,17 @@
-import { DatabaseSync } from 'node:sqlite';
+import { createClient } from '@libsql/client';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// Remote (Turso) when TURSO_DATABASE_URL is set; otherwise a local SQLite file under DATA_DIR.
+export const isRemote = !!process.env.TURSO_DATABASE_URL;
 
 export const DATA_DIR = path.resolve(process.env.DATA_DIR || 'data');
 export const DB_PATH = path.join(DATA_DIR, 'app.db');
 export const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 export const FILES_DIR = path.join(DATA_DIR, 'files');
-for (const d of [DATA_DIR, BACKUP_DIR, FILES_DIR]) fs.mkdirSync(d, { recursive: true });
+if (!isRemote) for (const d of [DATA_DIR, BACKUP_DIR, FILES_DIR]) fs.mkdirSync(d, { recursive: true });
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -114,41 +119,53 @@ CREATE TABLE IF NOT EXISTS notification_log (
 );
 `;
 
-function open() {
-  const c = new DatabaseSync(DB_PATH);
-  c.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  c.exec(SCHEMA);
+const connect = () => createClient(isRemote
+  ? { url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN }
+  : { url: pathToFileURL(DB_PATH).href });
+
+async function init(c) {
+  if (!isRemote) await c.execute('PRAGMA journal_mode=WAL');
+  await c.executeMultiple(SCHEMA);
   // Migrations for databases created by earlier versions.
-  const taskCols = c.prepare('PRAGMA table_info(tasks)').all().map((r) => r.name);
-  if (!taskCols.includes('schedules')) c.exec('ALTER TABLE tasks ADD COLUMN schedules TEXT');
-  return c;
+  const taskCols = (await c.execute('PRAGMA table_info(tasks)')).rows.map((r) => r.name);
+  if (!taskCols.includes('schedules')) await c.execute('ALTER TABLE tasks ADD COLUMN schedules TEXT');
 }
 
-let conn = open();
+let client = connect();
+await init(client);
 
-// node:sqlite refuses undefined/boolean bindings; normalise them.
+// libsql refuses undefined/boolean bindings; normalise them.
 const bind = (params) => params.map((v) => (v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v));
 
-let txDepth = 0;
-export const db = {
-  all: (sql, ...p) => conn.prepare(sql).all(...bind(p)),
-  get: (sql, ...p) => conn.prepare(sql).get(...bind(p)),
-  run: (sql, ...p) => conn.prepare(sql).run(...bind(p)),
-  exec: (sql) => conn.exec(sql),
-  /** Run fn inside a transaction. Nested calls join the outer transaction. */
-  tx(fn) {
-    if (txDepth > 0) return fn();
-    txDepth++;
-    conn.exec('BEGIN');
-    try { const r = fn(); conn.exec('COMMIT'); return r; } catch (e) { conn.exec('ROLLBACK'); throw e; } finally { txDepth--; }
-  },
-  /** Consistent snapshot copy of the live database (SQLite VACUUM INTO). */
-  backup(dest) { conn.exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`); },
-  close() { conn.close(); },
-  reopen() { conn = open(); },
+// Queries made inside db.tx() are routed to that transaction, even across awaits.
+const txStore = new AsyncLocalStorage();
+const query = async (sql, params) => {
+  const r = await (txStore.getStore() ?? client).execute({ sql, args: bind(params) });
+  return { ...r, rows: r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i]]))) };
 };
 
-const deviceTimezone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Dhaka'; } catch { return 'Asia/Dhaka'; } })();
+export const db = {
+  all: async (sql, ...p) => (await query(sql, p)).rows,
+  get: async (sql, ...p) => (await query(sql, p)).rows[0],
+  run: async (sql, ...p) => { const r = await query(sql, p); return { changes: r.rowsAffected, lastInsertRowid: Number(r.lastInsertRowid ?? 0) }; },
+  /** Run fn inside a transaction. Nested calls join the outer transaction. */
+  async tx(fn) {
+    if (txStore.getStore()) return fn();
+    const t = await client.transaction('write');
+    try { const r = await txStore.run(t, fn); await t.commit(); return r; } catch (e) { await t.rollback(); throw e; } finally { t.close(); }
+  },
+  /** Consistent snapshot copy of the live database (SQLite VACUUM INTO). Local file only. */
+  async backup(dest) {
+    if (isRemote) throw bad('File backups need a local database. Use Export (JSON) with a hosted database.');
+    await client.execute(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+  },
+  close() { client.close(); },
+  /** Close and leave no -wal/-shm files behind (needed before the db file is swapped on Windows). */
+  async release() { if (!isRemote) await client.execute('PRAGMA journal_mode=DELETE'); client.close(); },
+  async reopen() { client = connect(); await init(client); },
+};
+
+const deviceTimezone = process.env.APP_TIMEZONE || (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Dhaka'; } catch { return 'Asia/Dhaka'; } })(); // APP_TIMEZONE matters on Vercel (servers run in UTC)
 
 /** Activity types are user-defined (name + color) and edited in Settings; tasks store the type name. */
 export const DEFAULT_ACTIVITY_TYPES = [
@@ -175,29 +192,29 @@ export const DEFAULT_SETTINGS = {
   auto_backup: true,
 };
 
-export function getSettings() {
+export async function getSettings() {
   const s = structuredClone(DEFAULT_SETTINGS);
-  for (const row of db.all('SELECT key, value FROM settings')) {
+  for (const row of await db.all('SELECT key, value FROM settings')) {
     try { s[row.key] = JSON.parse(row.value); } catch { /* corrupt value: keep default */ }
   }
   return s;
 }
 
-export function saveSettings(patch) {
-  db.tx(() => {
+export async function saveSettings(patch) {
+  await db.tx(async () => {
     for (const [k, v] of Object.entries(patch)) {
-      db.run('INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', k, JSON.stringify(v));
+      await db.run('INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', k, JSON.stringify(v));
     }
   });
-  return getSettings();
+  return await getSettings();
 }
 
-export const activityTypes = () => {
-  const list = getSettings().activity_types;
+export const activityTypes = async () => {
+  const list = (await getSettings()).activity_types;
   return Array.isArray(list) && list.length ? list : DEFAULT_ACTIVITY_TYPES;
 };
 /** The type new tasks get when none is given: "Other" if it exists, else the first type. */
-export const defaultCategory = () => { const t = activityTypes(); return (t.find((x) => x.name === 'Other') || t[0]).name; };
+export const defaultCategory = async () => { const t = await activityTypes(); return (t.find((x) => x.name === 'Other') || t[0]).name; };
 
 // ---- shared validation helpers (throw -> JSON 4xx via the error handler in index.js) ----
 export const bad = (message, status = 400) => Object.assign(new Error(message), { status });
